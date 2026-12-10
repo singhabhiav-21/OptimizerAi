@@ -22,9 +22,24 @@ OLLAMA_MODELS = {
 # All map to llama3 variants since Groq doesn't have phi3
 GROQ_MODELS = {
     "phi3_mini": "llama-3.1-8b-instant",  # fast, cheap equivalent
-    "gemma3":"gemma3:4b",
+    "gemma3": "llama-3.1-8b-instant",
+    "qwen2_5": "llama-3.3-70b-versatile",
     "llama3": "llama-3.3-70b-versatile",  # heavy reasoning tasks
 }
+
+DEFAULT_ROUTING_KEY = "phi3_mini"
+
+
+def resolve_model(model_key: str, override: dict | None = None) -> tuple[str, str]:
+    """
+    Turn a classifier routing key (e.g. "phi3_mini") into (backend, model_tag).
+    A valid user override wins; otherwise LLM_BACKEND picks the table.
+    """
+    if override:
+        return override["backend"], override["model_tag"]
+    if LLM_BACKEND == "groq":
+        return "groq", GROQ_MODELS.get(model_key, GROQ_MODELS[DEFAULT_ROUTING_KEY])
+    return "ollama", OLLAMA_MODELS.get(model_key, OLLAMA_MODELS[DEFAULT_ROUTING_KEY])
 
 SYSTEM_PROMPT = """You are an intelligent financial analysis agent embedded in FinTracker.
 You have the user's real financial data. Be specific with numbers. Give concrete action recommendations.
@@ -36,21 +51,20 @@ async def call_llm(
         prompt: str,
         temperature: float = 0.3,
         max_tokens: int = 900,
+        override: dict | None = None,
 ) -> dict:
     """
-    Routes to Ollama or Groq based on LLM_BACKEND env var.
+    Routes to Ollama or Groq: the user's override if given, else LLM_BACKEND.
     Returns: {text, prompt_tokens, completion_tokens, total_tokens, backend}
+    Raises RuntimeError if the backend is unreachable or rejects the request.
     """
-    override = get_model_override()
-    if override:
-        if override["backend"] == "groq":
-            return await _call_groq_direct(override["model_tag"], prompt, temperature, max_tokens)
-        else:
-            return await _call_ollama_direct(override["model_tag"], prompt, temperature, max_tokens)
-    # default routing
-    if LLM_BACKEND == "groq":
-        return await _call_groq_direct(model_key, prompt, temperature, max_tokens)
-    return await _call_ollama_direct(model_key, prompt, temperature, max_tokens)
+    backend, model_tag = resolve_model(model_key, override)
+    try:
+        if backend == "groq":
+            return await _call_groq_direct(model_tag, prompt, temperature, max_tokens)
+        return await _call_ollama_direct(model_tag, prompt, temperature, max_tokens)
+    except httpx.HTTPError as e:
+        raise RuntimeError(f"{backend} request for model '{model_tag}' failed: {e}") from e
 
 
 async def _call_ollama_direct(model_tag, prompt, temperature, max_tokens):
@@ -123,15 +137,11 @@ async def check_backends() -> dict:
     return status
 
 
-async def stream_ollama(model_key: str, prompt: str, temperature: float = 0.3, max_tokens: int = 900):
+async def stream_ollama(model_tag: str, prompt: str, temperature: float = 0.3, max_tokens: int = 900):
     """
     Async generator that yields text chunks as they arrive from Ollama.
+    Takes a real Ollama tag (use resolve_model to get one).
     """
-    override = get_model_override()
-    if override and override["backend"] != "groq":
-        model_tag = override["model_tag"]
-    else:
-        model_tag = OLLAMA_MODELS.get(model_key, "phi3:mini")
 
     payload = {
         "model": model_tag,
@@ -167,18 +177,51 @@ AVAILABLE_MODELS = {
     "llama-3.3-70b-versatile":{"name": "LLaMA 3.3 70B (Groq)", "size": "cloud", "speed": "medium", "quality": "best"},
 }
 
-# User-overridable model (None = use classifier routing)
-_user_model_override: dict | None = None
+# ── Per-user model override ─────────────────────────────────────────────────
+# Stored in the user's session (never a global), so one user's choice
+# cannot affect anyone else.
+
+SESSION_OVERRIDE_KEY = "model_override"
+VALID_BACKENDS = ("ollama", "groq")
 
 
-def set_model_override(model_tag: str | None, backend: str | None = None):
-    global _user_model_override
+def validate_model_override(model_tag: str | None, backend: str | None) -> dict | None:
+    """
+    Return a clean override dict, or None for auto routing.
+    Raises ValueError if the tag/backend pair is not one we offer.
+    """
     if model_tag is None:
-        _user_model_override = None
+        return None
+    info = AVAILABLE_MODELS.get(model_tag)
+    if info is None:
+        raise ValueError(f"Unknown model '{model_tag}'")
+    is_cloud = info["size"] == "cloud"
+    if backend is None:
+        backend = "groq" if is_cloud else "ollama"
+    if backend not in VALID_BACKENDS:
+        raise ValueError(f"Unknown backend '{backend}'")
+    if is_cloud != (backend == "groq"):
+        raise ValueError(f"Model '{model_tag}' is not served by backend '{backend}'")
+    if backend == "groq" and not GROQ_API_KEY:
+        raise ValueError("Groq is not configured on this server")
+    return {"model_tag": model_tag, "backend": backend}
+
+
+def set_model_override(session, model_tag: str | None, backend: str | None = None) -> dict | None:
+    override = validate_model_override(model_tag, backend)
+    if override is None:
+        session.pop(SESSION_OVERRIDE_KEY, None)
     else:
-        _user_model_override = {"model_tag": model_tag, "backend": backend}
+        session[SESSION_OVERRIDE_KEY] = override
+    return override
 
 
-def get_model_override():
-    return _user_model_override
-
+def get_model_override(session) -> dict | None:
+    override = session.get(SESSION_OVERRIDE_KEY)
+    if not override:
+        return None
+    # Re-validate: the session may predate a config change (e.g. Groq key removed)
+    try:
+        return validate_model_override(override.get("model_tag"), override.get("backend"))
+    except ValueError:
+        return None

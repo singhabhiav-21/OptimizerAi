@@ -2,7 +2,10 @@ from contextlib import contextmanager
 
 from fintracker_base.databaseDAO.sqlConnector import get_connection, db
 import hashlib
+import hmac
 import os
+
+import bcrypt
 from datetime import datetime, timedelta
 
 # Rate limiting dictionary (in production, use Redis)
@@ -41,9 +44,35 @@ def isEmail(cursor, email):
 
 
 def hashpassword(password):
-    salt = os.urandom(16).hex()
-    hashed = hashlib.sha256((salt + password).encode()).hexdigest()
-    return salt + ":" + hashed
+    """Hash a password with bcrypt. Returns the bcrypt hash string."""
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+def verify_password(password, stored):
+    """
+    Check a password against a stored hash.
+    Supports bcrypt hashes and legacy "salt:sha256hex" hashes.
+    Returns (ok, needs_rehash): needs_rehash is True for a correct legacy hash.
+    """
+    if not stored:
+        return False, False
+    if stored.startswith("$2"):
+        try:
+            return bcrypt.checkpw(password.encode(), stored.encode()), False
+        except ValueError:
+            return False, False
+    if ":" in stored:
+        salt, real_hash = stored.split(":", 1)
+        ok = hmac.compare_digest(hashAgain(salt, password), real_hash)
+        return ok, ok
+    return False, False
+
+
+def rehash_if_needed(cursor, user_id, password, needs_rehash):
+    """Upgrade a legacy hash to bcrypt after a successful password check."""
+    if needs_rehash:
+        cursor.execute("UPDATE users SET password = %s WHERE user_id = %s",
+                       (hashpassword(password), user_id))
 
 
 def checkpassword(password):
@@ -122,13 +151,6 @@ def logIn(email, password):
         return False, None
 
     with db() as (conn, cursor):
-
-        salt = passwordSalt(cursor, email)
-        if not salt:
-            print("The email or password is incorrect!")
-            return False, None
-        hashedPw = hashAgain(salt, password)
-
         query = "SELECT password, user_id FROM users WHERE email = %s"
         cursor.execute(query, (email,))
         row = cursor.fetchone()
@@ -137,10 +159,11 @@ def logIn(email, password):
             return False, None
 
         stored_pw, user_id = row
-        _, realHashpw = stored_pw.split(":")
+        ok, needs_rehash = verify_password(password, stored_pw)
 
-        if hashedPw == realHashpw:
+        if ok:
             print("Login Successful")
+            rehash_if_needed(cursor, user_id, password, needs_rehash)
             # Reset rate limit on successful login
             if email in login_attempts:
                 del login_attempts[email]
@@ -150,17 +173,8 @@ def logIn(email, password):
             return False, None
 
 
-def passwordSalt(cursor, email):
-    query = "SELECT password FROM users WHERE email = %s"
-    cursor.execute(query, (email,))
-    result = cursor.fetchone()
-    if not result:
-        return None
-    salt, _ = result[0].split(":")
-    return salt
-
-
 def hashAgain(salt, password):
+    """Legacy SHA-256 hash. Only used to verify old hashes; never for new ones."""
     hashed = hashlib.sha256((salt + password).encode()).hexdigest()
     return hashed
 
@@ -212,10 +226,9 @@ def update_password(email, old_password, password, re_password):
             return False
 
         storedPw = row[0]
-        old_salt, realhashPw = storedPw.split(":")
-        oldPassword_hash = hashAgain(old_salt, old_password)
+        ok, _ = verify_password(old_password, storedPw)
 
-        if oldPassword_hash != realhashPw:
+        if not ok:
             print("The password is incorrect!")
             return False
         else:

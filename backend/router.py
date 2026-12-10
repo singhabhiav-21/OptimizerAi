@@ -9,15 +9,15 @@ from fastapi.responses import StreamingResponse
 from backend.classifier import classify
 from backend.financial_context import build_context_from_daos
 from backend.healthScore import compute_health_score
-from backend.ollama_client import call_llm
+from backend.ollama_client import call_llm, resolve_model
 from backend.metrics import compute_metrics
 from backend.agent import build_prompt, build_proactive_alerts
 from backend.ollama_client import (
     set_model_override,
     get_model_override,
     AVAILABLE_MODELS,
-    GROQ_API_KEY,        # ← add this
-    OLLAMA_BASE_URL,     # ← add this too, you need it in list_models
+    GROQ_API_KEY,
+    OLLAMA_BASE_URL,
 )
 router = APIRouter(prefix="/api/ai", tags=["AI Agent"])
 
@@ -70,6 +70,7 @@ async def analyze(
         llm_result = await call_llm(
             model_key=routing.model_key,
             prompt=prompt,
+            override=get_model_override(request.session),
         )
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
@@ -170,21 +171,14 @@ async def analyze_stream(
     health = compute_health_score(ctx)
     prompt = build_prompt(routing.task_type, body.query, ctx, health)
 
+    backend, model_tag = resolve_model(routing.model_key, get_model_override(request.session))
+
     async def event_stream():
-        override = get_model_override()
-
-        # Determine actual model being used
-        if override:
-            actual_model = override["model_tag"]
-            actual_backend = override["backend"]
-        else:
-            actual_model = routing.model_key
-            actual_backend = "ollama"
-
         meta = {
             "type": "meta",
             "task_type": routing.task_type,
-            "model_used": actual_model,
+            "model_used": model_tag,
+            "backend_used": backend,
             "complexity": routing.complexity,
             "routing_confidence": routing.confidence,
             "health_score": health.overall,
@@ -193,14 +187,19 @@ async def analyze_stream(
         }
         yield f"data: {json.dumps(meta)}\n\n"
 
-        if override and override.get("backend") == "groq":
-            from backend.ollama_client import _call_groq_direct
-            result = await _call_groq_direct(override["model_tag"], prompt, 0.3, 900)
-            yield f"data: {json.dumps({'type': 'token', 'text': result['text']})}\n\n"
-        else:
-            from backend.ollama_client import stream_ollama
-            async for token in stream_ollama(routing.model_key, prompt):
-                yield f"data: {json.dumps({'type': 'token', 'text': token})}\n\n"
+        try:
+            if backend == "groq":
+                from backend.ollama_client import _call_groq_direct
+                result = await _call_groq_direct(model_tag, prompt, 0.3, 900)
+                yield f"data: {json.dumps({'type': 'token', 'text': result['text']})}\n\n"
+            else:
+                from backend.ollama_client import stream_ollama
+                async for token in stream_ollama(model_tag, prompt):
+                    yield f"data: {json.dumps({'type': 'token', 'text': token})}\n\n"
+        except httpx.HTTPError as e:
+            # Headers are already sent, so report the failure in-stream
+            err = {"type": "error", "message": f"{backend} request for model '{model_tag}' failed: {e}"}
+            yield f"data: {json.dumps(err)}\n\n"
 
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
@@ -225,30 +224,36 @@ async def classify_query(
 
 
 @router.get("/status")
-async def ai_status():
+async def ai_status(user_id: int = Depends(get_current_user)):
     from backend.ollama_client import check_backends
     return await check_backends()
 
 @router.post("/model-preference")
-async def set_model_preference(body: ModelPreferenceRequest):
-    set_model_override(body.model_tag, body.backend)
-    return {"status": "ok", "override": get_model_override()}
+async def set_model_preference(
+    body: ModelPreferenceRequest,
+    request: Request,
+    user_id: int = Depends(get_current_user),
+):
+    try:
+        override = set_model_override(request.session, body.model_tag, body.backend)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"status": "ok", "override": override}
 
 @router.get("/models")
-async def list_models():
+async def list_models(request: Request, user_id: int = Depends(get_current_user)):
     # Get what's actually pulled in Ollama
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
             r = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
             pulled = [m["name"] for m in r.json().get("models", [])]
-            print("Pulled models:", pulled)
-    except:
+    except Exception:
         pulled = []
 
     groq_available = bool(GROQ_API_KEY)
 
     return {
-        "current_override": get_model_override(),
+        "current_override": get_model_override(request.session),
         "ollama_models": [
             {"tag": tag, **info, "available": tag in pulled}
             for tag, info in AVAILABLE_MODELS.items()

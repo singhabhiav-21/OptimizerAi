@@ -1,7 +1,7 @@
 from contextlib import contextmanager
 
 from fintracker_base.databaseDAO.sqlConnector import get_connection, db
-from fintracker_base.databaseDAO.userDAO import hashAgain
+from fintracker_base.databaseDAO.userDAO import verify_password, rehash_if_needed
 
 
 
@@ -93,12 +93,12 @@ def delete_account(current_user_id: int, account_id: int, password: str) -> bool
             return False
 
         stored_pw = row[0]
-        salt, real_hash_pw = stored_pw.split(":")
-        password_hash = hashAgain(salt, password)
+        ok, needs_rehash = verify_password(password, stored_pw)
 
-        if real_hash_pw != password_hash:
+        if not ok:
             print(f"Incorrect password for user {current_user_id}")
             return False
+        rehash_if_needed(cursor, current_user_id, password, needs_rehash)
 
         # Step 3: Delete the account (now safe because we verified ownership)
         query = "DELETE FROM account WHERE account_id = %s AND user_id = %s"

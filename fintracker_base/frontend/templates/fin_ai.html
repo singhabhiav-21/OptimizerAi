@@ -810,6 +810,10 @@ async function sendQuery() {
             bubble.textContent = aiText;
             container.scrollTop = container.scrollHeight;
 
+          } else if (data.type === 'error') {
+            aiText += (aiText ? '\n\n' : '') + `⚠ ${data.message}`;
+            bubble.textContent = aiText;
+
           } else if (data.type === 'done') {
             const latency = Math.round(performance.now() - start);
             // Append metrics card after streaming completes
@@ -983,12 +987,18 @@ async function selectModel(tag, backend, el) {
   currentModelOverride = tag ? { model_tag: tag, backend } : null;
 
   try {
-    await fetch(`${API}/api/ai/model-preference`, {
+    const r = await fetch(`${API}/api/ai/model-preference`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model_tag: tag, backend }),
       credentials: 'include',
     });
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      console.error('Model preference rejected:', err.detail || r.status);
+      el.classList.remove('active');
+      currentModelOverride = null;
+    }
   } catch(e) {
     console.error('Failed to set model preference', e);
   }

@@ -47,10 +47,18 @@ if not SECRET_KEY:
 
 # ==================== MIDDLEWARE  ====================
 
+# The frontend is served from this app (same origin), so CORS only matters for
+# other origins. List them explicitly: wildcard + credentials is unsafe.
+CORS_ORIGINS = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,  #
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -65,20 +73,6 @@ app.add_middleware(
     https_only=True,
 )
 app.include_router(ai_router)
-# 3. Debug middleware LAST (executes FIRST, so you see raw requests)
-@app.middleware("http")
-async def debug_session_middleware(request: Request, call_next):
-    print(f"\n{'=' * 60}")
-    print(f"📥 REQUEST: {request.method} {request.url.path}")
-    print(f"🍪 Incoming Cookies: {request.cookies}")
-
-    response = await call_next(request)
-
-    print(f"📤 RESPONSE: {response.status_code}")
-    print(f"🍪 Set-Cookie: {response.headers.get('set-cookie', 'NONE')}")
-    print(f"{'=' * 60}\n")
-
-    return response
 # ==================== STATIC FILES ====================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -157,7 +151,7 @@ class UpdateUserRequest(BaseModel):
 
 
 class UpdatePasswordRequest(BaseModel):
-    email: str
+    email: Optional[str] = None  # ignored: the email comes from the session
     old_password: str
     password: str
     re_password: str
@@ -301,10 +295,17 @@ async def update_user_endpoint(
 
 @app.put("/update-password")
 async def update_password_endpoint(
+        request: Request,
         data: UpdatePasswordRequest,
+        current_user_id: int = Depends(get_current_user),
 ):
-    result = update_password(
-        data.email, data.old_password, data.password, data.re_password
+    user_email = request.session.get("email")
+    if not user_email:
+        raise HTTPException(status_code=401)
+
+    result = await run_in_threadpool(
+        update_password,
+        user_email, data.old_password, data.password, data.re_password
     )
 
     if not result:
